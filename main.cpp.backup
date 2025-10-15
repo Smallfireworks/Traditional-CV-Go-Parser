@@ -1,0 +1,337 @@
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/highgui.hpp>
+#include <opencv2/imgproc.hpp>
+#include <iostream>
+#include <vector>
+#include <algorithm>
+#include <string>
+#include <numeric>
+#include <cmath>
+#include <iomanip>
+#include <fstream>
+#include <stdexcept>
+#include <sstream>
+
+// (sortCorners 和 cluster_and_average_lines 辅助函数和之前一样)
+std::vector<cv::Point> sortCorners(std::vector<cv::Point> corners) { /* ... 和之前一样 ... */ 
+    std::vector<cv::Point> sorted_corners;
+    if (corners.size() != 4) return sorted_corners;
+    std::sort(corners.begin(), corners.end(), [](const cv::Point& a, const cv::Point& b) { return a.y < b.y; });
+    std::vector<cv::Point> top_points = {corners[0], corners[1]};
+    std::vector<cv::Point> bottom_points = {corners[2], corners[3]};
+    std::sort(top_points.begin(), top_points.end(), [](const cv::Point& a, const cv::Point& b) { return a.x < b.x; });
+    sorted_corners.push_back(top_points[0]);
+    sorted_corners.push_back(top_points[1]);
+    std::sort(bottom_points.begin(), bottom_points.end(), [](const cv::Point& a, const cv::Point& b) { return a.x < b.x; });
+    sorted_corners.push_back(bottom_points[1]);
+    sorted_corners.push_back(bottom_points[0]);
+    return sorted_corners;
+}
+std::vector<float> cluster_and_average_lines(const std::vector<float>& positions, float min_dist) { /* ... 和之前一样 ... */ 
+    if (positions.empty()) return {};
+    std::vector<float> sorted_pos = positions;
+    std::sort(sorted_pos.begin(), sorted_pos.end());
+    std::vector<float> averaged_lines;
+    std::vector<float> current_cluster;
+    current_cluster.push_back(sorted_pos[0]);
+    for (size_t i = 1; i < sorted_pos.size(); ++i) {
+        if (sorted_pos[i] - current_cluster.back() < min_dist) {
+            current_cluster.push_back(sorted_pos[i]);
+        } else {
+            float sum = std::accumulate(current_cluster.begin(), current_cluster.end(), 0.0f);
+            averaged_lines.push_back(sum / current_cluster.size());
+            current_cluster.clear();
+            current_cluster.push_back(sorted_pos[i]);
+        }
+    }
+    if (!current_cluster.empty()) {
+        float sum = std::accumulate(current_cluster.begin(), current_cluster.end(), 0.0f);
+        averaged_lines.push_back(sum / current_cluster.size());
+    }
+    return averaged_lines;
+}
+
+int main() {
+    try {
+        std::cout << "=== 围棋棋盘识别程序启动 ===" << std::endl;
+
+        // --- 步骤 1：读取图片 ---
+        std::string image_path = "E:/project_save/go_img2sgf/images/test.jpg";
+        std::cout << "正在读取图片: " << image_path << std::endl;
+
+        cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
+        if (img.empty()) {
+            std::cerr << "错误: 无法读取图片文件 " << image_path << std::endl;
+            std::cerr << "请检查文件路径是否正确,文件是否存在。" << std::endl;
+            std::cout << "按任意键退出..." << std::endl;
+            cv::waitKey(0);
+            return 1;
+        }
+        std::cout << "图片读取成功! 尺寸: " << img.cols << "x" << img.rows << std::endl;
+        // --- 步骤 2：图片预处理 ---
+        std::cout << "正在进行图片预处理..." << std::endl;
+        cv::Mat resized_img;
+        int new_width = 800;
+        int new_height = static_cast<int>((static_cast<double>(img.rows) / img.cols) * new_width);
+        cv::resize(img, resized_img, cv::Size(new_width, new_height), 0, 0, cv::INTER_AREA);
+
+        cv::Mat gray_img, blurred_img, edges;
+        cv::cvtColor(resized_img, gray_img, cv::COLOR_BGR2GRAY);
+        cv::GaussianBlur(gray_img, blurred_img, cv::Size(5, 5), 0);
+        cv::Canny(blurred_img, edges, 50, 150);
+
+        // --- 步骤 3：查找棋盘轮廓 ---
+        std::cout << "正在查找棋盘轮廓..." << std::endl;
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(edges.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (contours.empty()) {
+            std::cerr << "错误: 未找到任何轮廓,无法识别棋盘。" << std::endl;
+            std::cerr << "建议: 请确保图片中有清晰的棋盘边界。" << std::endl;
+            std::cout << "按任意键退出..." << std::endl;
+            cv::waitKey(0);
+            return 1;
+        }
+
+        std::sort(contours.begin(), contours.end(), [](const auto& a, const auto& b) { return cv::contourArea(a) > cv::contourArea(b); });
+        std::vector<cv::Point> board_contour = contours[0];
+        std::cout << "找到 " << contours.size() << " 个轮廓,最大轮廓面积: " << cv::contourArea(board_contour) << std::endl;
+
+        double peri = cv::arcLength(board_contour, true);
+        std::vector<cv::Point> corners;
+        cv::approxPolyDP(board_contour, corners, 0.02 * peri, true);
+
+        std::cout << "检测到 " << corners.size() << " 个角点" << std::endl;
+
+        if (corners.size() != 4) {
+            std::cerr << "错误: 未能识别出四边形棋盘 (检测到 " << corners.size() << " 个角点)" << std::endl;
+            std::cerr << "建议: 请确保棋盘是完整的四边形,且边界清晰。" << std::endl;
+            std::cout << "按任意键退出..." << std::endl;
+            cv::waitKey(0);
+            return 1;
+        }
+
+        // --- 步骤 4：透视变换 ---
+        std::cout << "正在进行透视变换..." << std::endl;
+        {
+            std::vector<cv::Point> sorted_corners = sortCorners(corners);
+            float board_size = 600.0f;
+            std::vector<cv::Point2f> target_corners = {{0.0f, 0.0f}, {board_size, 0.0f}, {board_size, board_size}, {0.0f, board_size}};
+            std::vector<cv::Point2f> src_corners_f;
+            for(const auto& pt : sorted_corners) { src_corners_f.push_back(cv::Point2f(pt.x, pt.y)); }
+            cv::Mat transform_matrix = cv::getPerspectiveTransform(src_corners_f, target_corners);
+            cv::Mat warped_board;
+            cv::warpPerspective(resized_img, warped_board, transform_matrix, cv::Size(board_size, board_size));
+            std::cout << "透视变换完成,棋盘尺寸: " << board_size << "x" << board_size << std::endl;
+
+            // --- 步骤 5：霍夫变换检测棋盘线 ---
+            std::cout << "正在检测棋盘线..." << std::endl;
+            cv::Mat warped_gray, warped_edges;
+            cv::cvtColor(warped_board, warped_gray, cv::COLOR_BGR2GRAY);
+            cv::Canny(warped_gray, warped_edges, 50, 150);
+            std::vector<cv::Vec4i> lines;
+            cv::HoughLinesP(warped_edges, lines, 1, CV_PI / 180, 80, board_size / 8, 10);
+
+            std::cout << "霍夫变换检测到 " << lines.size() << " 条线段" << std::endl;
+
+            std::vector<float> horizontal_positions, vertical_positions;
+            for (const auto& line : lines) {
+                float x1 = line[0], y1 = line[1], x2 = line[2], y2 = line[3];
+                float angle = std::atan2(y2 - y1, x2 - x1) * 180.0 / CV_PI;
+                if (std::abs(angle) < 10) { horizontal_positions.push_back((y1 + y2) / 2.0f); }
+                else if (std::abs(std::abs(angle) - 90) < 10) { vertical_positions.push_back((x1 + x2) / 2.0f); }
+            }
+
+            // --- 步骤 6：聚类和平均化棋盘线 ---
+            std::cout << "正在聚类棋盘线..." << std::endl;
+            float min_dist_between_lines = board_size / 25.0f;
+            std::vector<float> final_h_lines = cluster_and_average_lines(horizontal_positions, min_dist_between_lines);
+            std::vector<float> final_v_lines = cluster_and_average_lines(vertical_positions, min_dist_between_lines);
+
+            std::cout << "检测到 " << final_h_lines.size() << " 条横线, " << final_v_lines.size() << " 条竖线" << std::endl;
+
+            // --- 步骤 7：验证和选择19条线 ---
+            if (final_h_lines.size() < 19 || final_v_lines.size() < 19) {
+                std::cerr << "错误: 检测到的棋盘线不足。" << std::endl;
+                std::cerr << "检测到 " << final_h_lines.size() << " 条横线 (需要至少19条)" << std::endl;
+                std::cerr << "检测到 " << final_v_lines.size() << " 条竖线 (需要至少19条)" << std::endl;
+                std::cerr << "建议: 请确保棋盘图片清晰,光线均匀,棋盘线条完整。" << std::endl;
+                std::cout << "按任意键退出..." << std::endl;
+                cv::waitKey(0);
+                return 1;
+            }
+
+            std::cout << "棋盘线检测成功!" << std::endl;
+
+            // 如果检测到的线多于19条，只取最中间的19条
+            if(final_h_lines.size() > 19) {
+                size_t start = (final_h_lines.size() - 19) / 2;
+                final_h_lines = std::vector<float>(final_h_lines.begin() + start, final_h_lines.begin() + start + 19);
+                std::cout << "横线数量超过19条,已选择中间的19条" << std::endl;
+            }
+            if(final_v_lines.size() > 19) {
+                size_t start = (final_v_lines.size() - 19) / 2;
+                final_v_lines = std::vector<float>(final_v_lines.begin() + start, final_v_lines.begin() + start + 19);
+                std::cout << "竖线数量超过19条,已选择中间的19条" << std::endl;
+            }
+
+            std::sort(final_h_lines.begin(), final_h_lines.end());
+            std::sort(final_v_lines.begin(), final_v_lines.end());
+
+                // --- 步骤 8：识别棋子 ---
+                std::cout << "正在识别棋子..." << std::endl;
+                cv::Mat hsv_board;
+                cv::cvtColor(warped_board, hsv_board, cv::COLOR_BGR2HSV);
+                int roi_radius = static_cast<int>((board_size / 18.0f) / 3.5f);
+                const int BLACK_V_MAX = 100;
+                const int WHITE_S_MAX = 70;
+                std::vector<std::vector<int>> board_state(19, std::vector<int>(19, 0));
+
+                int black_count = 0, white_count = 0;
+                for (size_t y = 0; y < 19; ++y) {
+                    for (size_t x = 0; x < 19; ++x) {
+                        int center_x = static_cast<int>(final_v_lines[x]);
+                        int center_y = static_cast<int>(final_h_lines[y]);
+
+                        // 确保ROI在图像范围内
+                        cv::Rect roi_rect(center_x - roi_radius, center_y - roi_radius, roi_radius * 2, roi_radius * 2);
+                        roi_rect &= cv::Rect(0, 0, hsv_board.cols, hsv_board.rows);
+                        if(roi_rect.width == 0 || roi_rect.height == 0) {
+                            std::cout << "警告: 位置 (" << x << "," << y << ") 的ROI超出图像边界,跳过" << std::endl;
+                            continue;
+                        }
+
+                        cv::Scalar mean_hsv = cv::mean(hsv_board(roi_rect));
+                        float s = mean_hsv[1];
+                        float v = mean_hsv[2];
+
+                        if (v < BLACK_V_MAX) {
+                            board_state[y][x] = 1;  // 黑子
+                            black_count++;
+                        } else if (s < WHITE_S_MAX) {
+                            board_state[y][x] = -1;  // 白子
+                            white_count++;
+                        }
+                    }
+                }
+
+                std::cout << "棋子识别完成! 黑子: " << black_count << " 个, 白子: " << white_count << " 个" << std::endl;
+
+                // --- 步骤 9：可视化结果 ---
+                std::cout << "正在生成可视化结果..." << std::endl;
+
+                // 9.1 创建带边框的新画布
+                int margin = 40; // 边框宽度
+                cv::Mat final_image(warped_board.rows + margin, warped_board.cols + margin, warped_board.type(), cv::Scalar(200, 200, 200)); // 浅灰色背景
+                cv::Rect roi(margin, 0, warped_board.cols, warped_board.rows);
+                warped_board.copyTo(final_image(roi));
+
+                // 9.2 绘制棋子标注
+                for (size_t y = 0; y < 19; ++y) {
+                    for (size_t x = 0; x < 19; ++x) {
+                        if (board_state[y][x] != 0) {
+                            int center_x = static_cast<int>(final_v_lines[x]) + margin; // 加上边框偏移
+                            int center_y = static_cast<int>(final_h_lines[y]);
+                            cv::Scalar color = (board_state[y][x] == 1) ? cv::Scalar(0, 0, 255) : cv::Scalar(255, 0, 0);
+                            cv::circle(final_image, cv::Point(center_x, center_y), roi_radius + 3, color, 2);
+                        }
+                    }
+                }
+
+                // 9.3 绘制规范坐标
+                std::string x_labels = "ABCDEFGHJKLMNOPQRST";
+                for (size_t x = 0; x < 19; ++x) {
+                    int pos_x = static_cast<int>(final_v_lines[x]) + margin;
+                    int pos_y = warped_board.rows + 25;
+                    std::string label = std::string(1, x_labels[x]);
+                    cv::putText(final_image, label, cv::Point(pos_x - 5, pos_y), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 0), 2);
+                }
+                for (size_t y = 0; y < 19; ++y) {
+                    int pos_x = 15;
+                    int pos_y = static_cast<int>(final_h_lines[y]) + 5;
+                    std::string label = std::to_string(19 - y);
+                    cv::putText(final_image, label, cv::Point(pos_x, pos_y), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 0), 2);
+                }
+
+                // 保存可视化结果
+                std::string output_image_path = "E:/project_save/go_img2sgf/board_result.jpg";
+                cv::imwrite(output_image_path, final_image);
+                std::cout << "可视化结果已保存到: " << output_image_path << std::endl;
+
+                cv::imshow("Final Professional Result", final_image);
+
+                // --- 步骤 10：生成SGF文件 ---
+                std::cout << "正在生成SGF文件..." << std::endl;
+                std::string sgf_header = "(;GM[1]FF[4]CA[UTF-8]AP[GoImg2Sgf:1.0]SZ[19]";
+                std::string sgf_black_stones = "AB";
+                std::string sgf_white_stones = "AW";
+                bool has_black = false, has_white = false;
+
+                for (int y = 0; y < 19; ++y) {
+                    for (int x = 0; x < 19; ++x) {
+                        if (board_state[y][x] != 0) {
+                            char col = 'a' + x;
+                            if (x >= 8) col++; // 跳过 'i'
+                            char row = 'a' + y;
+                            if (board_state[y][x] == 1) {
+                                sgf_black_stones += "[" + std::string(1, col) + std::string(1, row) + "]";
+                                has_black = true;
+                            } else {
+                                sgf_white_stones += "[" + std::string(1, col) + std::string(1, row) + "]";
+                                has_white = true;
+                            }
+                        }
+                    }
+                }
+
+                // 拼接完整的SGF字符串
+                std::string sgf_content = sgf_header;
+                if (has_black) sgf_content += sgf_black_stones;
+                if (has_white) sgf_content += sgf_white_stones;
+                sgf_content += ")";
+
+                // 写入SGF文件
+                std::string sgf_output_path = "E:/project_save/go_img2sgf/board_result.sgf";
+                std::ofstream sgf_file(sgf_output_path);
+                if (!sgf_file.is_open()) {
+                    std::cerr << "错误: 无法创建SGF文件 " << sgf_output_path << std::endl;
+                } else {
+                    sgf_file << sgf_content;
+                    sgf_file.close();
+                    std::cout << "SGF文件已保存到: " << sgf_output_path << std::endl;
+                }
+
+                std::cout << "\n=== 处理完成! ===" << std::endl;
+                std::cout << "结果摘要:" << std::endl;
+                std::cout << "  - 黑子: " << black_count << " 个" << std::endl;
+                std::cout << "  - 白子: " << white_count << " 个" << std::endl;
+                std::cout << "  - 输出图片: " << output_image_path << std::endl;
+                std::cout << "  - 输出SGF: " << sgf_output_path << std::endl;
+                std::cout << "\n按任意键关闭窗口..." << std::endl;
+        }
+
+        cv::waitKey(0);
+        return 0;
+
+    } catch (const cv::Exception& e) {
+        std::cerr << "\n=== OpenCV异常 ===" << std::endl;
+        std::cerr << "错误信息: " << e.what() << std::endl;
+        std::cerr << "错误代码: " << e.code << std::endl;
+        std::cerr << "发生位置: " << e.file << ":" << e.line << std::endl;
+        std::cout << "\n按任意键退出..." << std::endl;
+        cv::waitKey(0);
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "\n=== 标准异常 ===" << std::endl;
+        std::cerr << "错误信息: " << e.what() << std::endl;
+        std::cout << "\n按任意键退出..." << std::endl;
+        cv::waitKey(0);
+        return 1;
+    } catch (...) {
+        std::cerr << "\n=== 未知异常 ===" << std::endl;
+        std::cerr << "程序遇到了未知错误" << std::endl;
+        std::cout << "\n按任意键退出..." << std::endl;
+        cv::waitKey(0);
+        return 1;
+    }
+}

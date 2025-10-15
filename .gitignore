@@ -1,0 +1,29 @@
+# CMake and build files
+/build/
+/out/
+CMakeLists.txt.user
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# Visual Studio Code specific
+.vscode/
+
+# Compiled files and binaries
+*.exe
+*.dll
+*.so
+*.lib
+*.a
+*.obj
+*.o
+
+# Log and output files
+*.log
+*.swp
+*~
+# Ignore the generated SGF file to keep the repo source-only
+output.sgf
+
+# macOS specific
+.DS_Store
