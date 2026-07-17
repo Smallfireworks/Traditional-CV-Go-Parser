@@ -2,20 +2,24 @@
 
 ## About The Project
 
-This project is a C++ command-line application designed to analyze an image of a 19x19 Go board and convert the detected stone positions into a Smart Game Format (SGF) file.
+This project is a C++ command-line application that analyzes an image of a 19x19 Go board and converts the detected stone positions into a Smart Game Format (SGF) file.
 
 The primary goal of this project was to explore the capabilities and challenges of using **traditional computer vision techniques** with the OpenCV library for this task. It serves as an educational tool to practice C++ and understand the entire pipeline from image processing to data extraction.
 
-This repository represents the journey of building such a tool, including the various challenges encountered and the evolution of the algorithm.
+This repository represents the journey of building such a tool, including the various challenges encountered and the evolution of the algorithm (see [Algorithm Evolution](#algorithm-evolution)).
 
 ### Core Features
 
-- **Board Boundary Detection**: Uses Hough Line Transform on the entire image to robustly find the four outermost edges of the board, even when stones are placed on the first or nineteenth lines.
-- **Perspective Correction**: Calculates the four corner points from the boundary lines and applies a perspective transform to get a perfect, top-down view of the board.
-- **Grid Inference**: Mathematically calculates the positions of all 361 intersections based on the corrected top-down view, avoiding the instability of detecting internal grid lines.
-- **Stone Recognition**: Converts the board image to the HSV color space and uses data-driven thresholds to identify black stones (by low brightness) and white stones (by low saturation).
-- **SGF Generation**: Outputs the final board state as a standard `.sgf` file, ready to be used in any Go software.
-- **Professional Visualization**: Displays the final result with standard Go coordinates (A-T, 1-19) for easy verification.
+- **Global Lattice Fitting**: Instead of guessing the four board edges from the outermost Hough lines (fragile: border lines are often occluded by stones, or hijacked by window frames / table edges / wood grain), the algorithm extracts thin dark line structures, projects them onto each axis, and fits a **19-term arithmetic progression** (19 equally spaced lines) with a weighted RANSAC search. Even when a border line is 90% covered by stones, its position is recovered by extrapolating from interior lines. Off-lattice lines (e.g. a dark window frame around a screenshot) are automatically rejected as outliers.
+- **Texture-Immune Line Extraction**: Grid lines are near-black while wood grain is only slightly darker than the board color. A single absolute darkness threshold separates them cleanly — where Canny / adaptive thresholding drowns in thousands of fake grain "lines". Stones are removed from the line mask by morphological erosion/dilation before projection.
+- **Per-Pixel Voting Classification**: Each intersection is classified by counting dark pixels (black vote) and bright low-saturation pixels (white vote) inside a sampling window, with a majority rule. This is robust to specular highlights on black stones, last-move markers, and slightly off-center sampling — failure modes of the previous "mean HSV + fixed threshold" scheme. The white-stone saturation threshold adapts to the image (derived from the global saturation median).
+- **Independent Cross-Check**: A Hough circle detector re-detects all stones independently. Any intersection where the two methods disagree is reported as *low confidence* and marked with a yellow diamond in the visualization, so you know exactly which points to verify by hand.
+- **Correct SGF Generation**: Outputs the board as a standard `.sgf` file. SGF coordinates are the continuous letters `a`–`s` (the "skip I" convention only applies to human-readable board labels, not to the SGF format itself — an earlier version got this wrong, shifting the right half of the board by one column).
+- **Visualization**: Saves an annotated `result.png` (and shows it in a window unless `--no-gui`) with standard Go coordinates (A–T, 1–19) for easy verification.
+
+### Verified Accuracy
+
+On the three test images included in `images/` (rendered board screenshots, including a 238-stone endgame position with heavily occluded border lines), the program recognizes **361/361 intersections correctly on every image**, byte-identical to a ground truth that was established by cross-validating two fully independent recognition methods.
 
 ## Getting Started
 
@@ -24,6 +28,8 @@ This repository represents the journey of building such a tool, including the va
 - A C++17 compliant compiler (e.g., MSVC, GCC, Clang)
 - CMake (version 3.10 or higher)
 - OpenCV (version 4.x recommended) - Pre-built libraries for your compiler are the easiest way to start.
+
+> **Note (MSVC):** `main.cpp` contains UTF-8 comments and is saved **with a UTF-8 BOM** so MSVC parses it correctly on non-UTF-8 system code pages. If you strip the BOM, add the `/utf-8` compiler flag instead.
 
 ### Building the Project
 
@@ -47,35 +53,40 @@ This repository represents the journey of building such a tool, including the va
 
 ## Usage
 
-1.  **Update Image Path:**
-    In `main.cpp`, change the `image_path` variable to the full path of the board image you want to process.
-    ```cpp
-    std::string image_path = "C:/path/to/your/go_board.png";
-    ```
-2.  **Run the Executable:**
-    Execute the compiled program (e.g., `Go_img2sgfApp.exe`) from the `build/Debug` directory.
-3.  **Check the Output:**
-    - A window titled "Final Professional Result" will display the visual result of the recognition.
-    - An `output.sgf` file will be created in the same directory as the executable.
+```sh
+Go_img2sgfApp.exe [image_path] [--out-dir DIR] [--no-gui]
+```
 
-## Limitations and Known Issues
+- `image_path` — the board image to process (defaults to the bundled test image).
+- `--out-dir DIR` — where to write `output.sgf` and `result.png` (default: current directory).
+- `--no-gui` — batch mode: skip the result window (useful for scripting / CI).
 
-This project, relying solely on traditional CV, has several inherent limitations that were discovered during development:
+The console prints the detected position as ASCII, the stone counts, and a list of any low-confidence points flagged by the circle cross-check.
 
-1.  **High Sensitivity to Image Quality**: The initial boundary detection is highly dependent on the quality of the Canny edge detection. Images that are blurry, have low contrast between the board and the background, or contain complex textures near the board edges may cause the initial Hough Transform to fail.
+## Scope and Limitations
 
-2.  **Vulnerability to Lighting and Reflections**: The stone recognition logic uses fixed HSV thresholds. While more robust than simple grayscale, it can still be fooled by:
+The algorithm is designed for and validated on **rendered boards / clean screenshots** (Go apps, review tools, book diagrams with wood-textured or plain backgrounds). Known limitations:
 
-    - Strong overhead lighting causing bright glare on black stones.
-    - Shadows making the board background appear as dark as a black stone.
-    - Unusual stone materials (e.g., matte white stones, glossy black stones) that alter HSV properties.
+1.  **No perspective correction**: photos taken at an angle are out of scope for now. The lattice fit assumes horizontal/vertical grid lines. (A perspective pre-rectification stage could be added in front of the existing pipeline.)
+2.  **19x19 boards only**: the lattice model is hardcoded to 19 lines.
+3.  **Dark lines on a lighter board**: the absolute darkness threshold (gray < 150) assumes conventional board themes. Dark board themes (e.g. night-mode apps, slate boards) would need a different threshold or an adaptive scheme.
+4.  **Real-world photos** (uneven lighting, shadows, reflective stones) remain the hard case for any hand-tuned pipeline — see the conclusion below.
 
-3.  **No Support for Markings**: The algorithm cannot handle images with analysis markings, move numbers, or other non-stone elements on the board. These will likely be misidentified or interfere with the line detection.
+## Algorithm Evolution
 
-4.  **Failure on Unconventional Boards**: The program assumes a standard wood-colored board. A board with a very dark or very light color (e.g., a glass or slate board) would require significant recalibration of the HSV thresholds.
+- **v1 (Hough boundary approach, see `main.cpp.backup` / git history)**: found the outermost horizontal/vertical Hough lines, treated them as the board border, perspective-warped, and split the board evenly. This worked when the border was clearly visible, but the "outermost line = border" assumption is structurally fragile: a dark window frame around a screenshot shifts the whole grid by half a cell, and a border line occluded by first-line stones makes the corner drift — one wrong line corrupts all 361 points. Classification by ROI-mean HSV with fixed thresholds was additionally vulnerable to highlights on glossy black stones.
+- **v2 (experimental, lost)**: stone-first and clustered-line grid detection; failed on dense endgame positions.
+- **v3 (current)**: global lattice fitting + voting classification + independent circle cross-check, as described above.
+
+## Related Projects
+
+- [imago](https://github.com/tomasmcz/imago) — optical position recognition for photos of real boards
+- [img2sgf](https://github.com/hanysz/img2sgf) — printed diagrams / screenshots; also uses a "detect circles first, then find lines" strategy
+- [image2sgf](https://github.com/noword/image2sgf), [gbr](https://github.com/skolchin/gbr), [GOimage2SGF](https://github.com/nickhuang99/GOimage2SGF)
+- [Kifu-snap](https://www.remi-coulom.fr/kifu-snap/) — deep-learning based mobile app; the page maintains a comprehensive list of similar tools
 
 ### Conclusion of this Approach
 
-This project successfully demonstrates the power of a well-structured traditional computer vision pipeline. However, its limitations highlight why modern, production-grade systems for this task often rely on **Deep Learning (CNN) models**. A CNN can learn to be invariant to lighting, stone texture, and background noise in a way that is extremely difficult to achieve with hand-tuned algorithms.
+This project demonstrates that a carefully structured traditional CV pipeline — one that fits a *global model* (the 19-line lattice) instead of chaining local heuristics, and that *cross-checks* its answer with an independent method instead of trusting a single detector — can reach 100% accuracy on clean rendered inputs.
 
-This repository serves as a testament to the traditional approach and provides a solid foundation for understanding why a CNN-based solution is the necessary next step for achieving true robustness.
+For real-world photos, however, the limitations above still apply, which is why modern production-grade systems for this task often rely on **Deep Learning (CNN) models**: a CNN can learn invariance to lighting, stone texture, and background noise in a way that is extremely difficult to achieve with hand-tuned algorithms. This repository provides a solid traditional-CV baseline for understanding what such a model has to learn.

@@ -22,8 +22,12 @@ cmake_install.cmake
 *.log
 *.swp
 *~
-# Ignore the generated SGF file to keep the repo source-only
+# Ignore generated outputs to keep the repo source-only
 output.sgf
+result.png
+
+# Diagnostic / prototyping scratch directory
+/_diag/
 
 # macOS specific
 .DS_Store
